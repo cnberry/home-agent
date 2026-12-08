@@ -236,6 +236,14 @@ def bridge(args: argparse.Namespace) -> int:
             getattr(args, "source", "bridge"),
             getattr(args, "request_id", None),
         )
+        if result.get("status") == "completed":
+            database = Database(settings.database_path, settings.max_queue)
+            database.initialize()
+            database.record_event(
+                "bridge_delivered",
+                job_id=result.get("job_id"),
+                details={"transport": "control_socket"},
+            )
         print(result.get("response") or result.get("error") or result.get("status"))
         return 0 if result.get("status") == "completed" else 1
     database = Database(settings.database_path, settings.max_queue)

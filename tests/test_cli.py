@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import socket
+import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -102,3 +105,44 @@ def test_bridge_timeout_keeps_work_durable_and_queue_bounded(
     second = cli("bridge", "--wait-timeout", "0", input="second task")
     assert second.returncode == 1, second.stderr
     assert second.stderr.strip()
+
+
+def test_configured_bridge_records_delivery_event(
+    cli: Callable[..., subprocess.CompletedProcess[str]], cli_config: Path
+) -> None:
+    socket_path = cli_config.parent / "data" / "runtime" / "runtime.sock"
+    socket_path.parent.mkdir(parents=True)
+    cli_config.write_text(
+        cli_config.read_text(encoding="utf-8").replace(
+            "[backup]", f"routing_config = {json.dumps(str(socket_path))}\n[backup]"
+        ),
+        encoding="utf-8",
+    )
+    ready = threading.Event()
+
+    def serve() -> None:
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(socket_path))
+            server.listen(1)
+            ready.set()
+            connection, _ = server.accept()
+            with connection:
+                connection.recv(4096)
+                connection.sendall(
+                    b'{"job_id":7}\n{"job_id":7,"status":"completed",'
+                    b'"response":"synthetic"}\n'
+                )
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    assert ready.wait(2)
+    result = cli("bridge", "--wait-timeout", "2", input="synthetic bridge")
+    thread.join(timeout=2)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "synthetic"
+    with sqlite3.connect(cli_config.parent / "data" / "runtime" / "runtime.sqlite3") as db:
+        event = db.execute(
+            "SELECT event,job_id,details FROM interaction_events WHERE event='bridge_delivered'"
+        ).fetchone()
+    assert event == ("bridge_delivered", 7, '{"transport": "control_socket"}')
