@@ -69,6 +69,9 @@ Only configured operations in the inventory action allowlist become capabilities
    target receives a safe clarification; `0`/invalid results and compound requests
    reach Codex before any local dispatch. Schema-constrained output is limited to 12
    tokens.
+   Unambiguous immediate gate `open`/`close` requests use the same deterministic action
+   guard as explicit power requests, avoiding unnecessary local-model ambiguity while
+   retaining all unsafe-mutation and dispatch validation guards.
 4. Code extracts an explicit numeric temperature or named heating mode. Validate
    the native unit, bounds and whole-degree requirement; never invent a setpoint.
    This first release supports Fahrenheit locally; Celsius requests ask for clarification.
