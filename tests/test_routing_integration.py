@@ -142,6 +142,86 @@ async def test_unambiguous_explicit_power_uses_router_without_qwen(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_unambiguous_explicit_gate_action_uses_router_without_qwen(tmp_path):
+    cfg, db = fixture(
+        tmp_path,
+        "print(json.dumps({'event':'dispatch_ready'}),flush=True)\n"
+        "assert sys.stdin.readline().strip()=='GO'\n"
+        "print(json.dumps({'event':'result','outcome':'confirmed',"
+        "'reply':request['capability']}),flush=True)\n",
+    )
+    catalog_path = tmp_path / "catalog.json"
+    catalog = json.loads(catalog_path.read_text())
+    catalog["capabilities"] = [
+        {
+            "id": f"gate:guest-room:{action}",
+            "service": "gate",
+            "target": "guest-room",
+            "aliases": ["guest gate"],
+            "action": action,
+            "label": f"{action} guest gate",
+            "mutation": action != "status",
+        }
+        for action in ("open", "close", "status")
+    ]
+    catalog_path.write_text(json.dumps(catalog))
+    router = LocalRouter(cfg, db)
+    router.classify = lambda *_: (_ for _ in ()).throw(AssertionError("Qwen called"))
+
+    job = db.enqueue("telegram", "Open the garage a.k.a. the guest gate")
+    assert job is not None
+    result = await router.run(
+        job.prompt, Performance(db, job), lambda: None
+    )
+
+    assert result == {"event": "result", "outcome": "confirmed", "reply": "gate:guest-room:open"}
+    with db.connect() as connection:
+        interpreted = connection.execute(
+            "SELECT details FROM interaction_events WHERE event='interpreted'"
+        ).fetchone()
+    assert interpreted is not None
+    assert json.loads(interpreted[0])["decision"]["prompt_version"] == "deterministic_gate_v1"
+
+
+@pytest.mark.asyncio
+async def test_explicit_gate_action_keeps_negated_request_safe(tmp_path):
+    cfg, db = fixture(tmp_path)
+    catalog_path = tmp_path / "catalog.json"
+    catalog = json.loads(catalog_path.read_text())
+    catalog["capabilities"] = [
+        {
+            "id": f"gate:guest-room:{action}",
+            "service": "gate",
+            "target": "guest-room",
+            "aliases": ["guest gate"],
+            "action": action,
+            "label": f"{action} guest gate",
+            "mutation": action != "status",
+        }
+        for action in ("open", "close", "status")
+    ]
+    catalog_path.write_text(json.dumps(catalog))
+    config = json.loads(cfg.read_text())
+    config["port"] = 1
+    cfg.write_text(json.dumps(config))
+    router = LocalRouter(cfg, db)
+    job = db.enqueue("telegram", "Do not open the guest gate")
+    assert job is not None
+
+    result = await router.run(
+        job.prompt,
+        Performance(db, job),
+        lambda: (_ for _ in ()).throw(AssertionError("dispatch")),
+    )
+
+    assert result == {
+        "outcome": "clarify",
+        "reason": "unsafe_mutation_request",
+        "reply": "Please confirm the immediate action; I have not changed anything.",
+    }
+
+
+@pytest.mark.asyncio
 async def test_room_alias_keeps_negated_mutation_safe(tmp_path):
     cfg, db = fixture(tmp_path)
     catalog_path = tmp_path / "catalog.json"

@@ -69,6 +69,25 @@ def explicit_power_action(prompt: str) -> str | None:
     return "on" if on and not off else "off" if off and not on else None
 
 
+def explicit_gate_action(prompt: str) -> str | None:
+    """Recognize a simple immediate gate verb without asking the local model."""
+    match = re.match(r"^\s*(?:please\s+)?(open|close)\b", prompt, re.I)
+    if not match:
+        return None
+    actions = {value.casefold() for value in re.findall(r"\b(open|close)\b", prompt, re.I)}
+    return match.group(1).casefold() if len(actions) == 1 else None
+
+
+def matches_requested_action(
+    candidate: dict[str, Any], requested_action: str | None, requested_power: str | None
+) -> bool:
+    if requested_action is None:
+        return False
+    if requested_power is not None:
+        return power_action(candidate.get("action")) == requested_power
+    return str(candidate.get("action")).casefold() == requested_action
+
+
 def alias_variants(aliases: list[str]) -> list[str]:
     variants = list(aliases)
     for alias in aliases:
@@ -140,8 +159,8 @@ class LocalRouter:
             "op=0 means clarify/no action. op=-1 means complex request for another agent. "
             "Questions about current state use status. For negated, conditional, quoted, "
             "future, or compound requests, return op=0. Do not act on those requests. "
-            "If an immediate power request "
-            "explicitly says on or off, select only the matching operation; never invert it. "
+            "If an immediate power request explicitly says on or off, or an immediate gate "
+            "request says open or close, select only the matching operation; never invert it. "
             "Natural phrasing may include an alias expansion shown in the aliases field, "
             "such as 'living room tv' for 'living tv'; do not infer any other target. "
             "Unsupported changes such as brightness or dimming require clarification. "
@@ -268,14 +287,20 @@ class LocalRouter:
                 "reply": "Please confirm the immediate action; I have not changed anything.",
             }
         requested_power = explicit_power_action(prompt)
-        power_matches = (
-            [c for c in candidates if power_action(c.get("action")) == requested_power]
-            if requested_power is not None
+        requested_action = requested_power or explicit_gate_action(prompt)
+        action_matches = (
+            [
+                c
+                for c in candidates
+                if matches_requested_action(c, requested_action, requested_power)
+            ]
+            if requested_action is not None
             else []
         )
         deterministic = (
-            self.mode != "observe" and requested_power is not None and len(power_matches) == 1
+            self.mode != "observe" and requested_action is not None and len(action_matches) == 1
         )
+        decision: dict[str, Any]
         if deterministic:
             perf.data.update(
                 engine="deterministic",
@@ -285,8 +310,12 @@ class LocalRouter:
             )
             started = time.monotonic_ns()
             decision = {
-                "op": candidates.index(power_matches[0]) + 1,
-                "prompt_version": "deterministic_power_v1",
+                "op": candidates.index(action_matches[0]) + 1,
+                "prompt_version": (
+                    "deterministic_power_v1"
+                    if requested_power is not None
+                    else "deterministic_gate_v1"
+                ),
                 "model_timings": {},
             }
             perf.data["inference_ms"] = (time.monotonic_ns() - started) / 1e6
@@ -335,9 +364,10 @@ class LocalRouter:
                 "outcome": "clarify",
                 "reply": "Please confirm the immediate action; I have not changed anything.",
             }
-        if requested_power and any(
-            power_action(candidate.get("action")) for candidate in candidates
-        ) and power_action(c.get("action")) != requested_power:
+        if requested_action and any(
+            matches_requested_action(candidate, requested_action, requested_power)
+            for candidate in candidates
+        ) and not matches_requested_action(c, requested_action, requested_power):
             return {
                 "outcome": "fallback",
                 "reason": "local_intent_conflict",
